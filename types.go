@@ -28,6 +28,34 @@ type APIErrorDetail struct {
 	Message string `json:"message"`
 }
 
+// UnmarshalJSON tolerates both numeric and string Cloudflare error codes so
+// unexpected code types never prevent decoding an error envelope.
+func (d *APIErrorDetail) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Code    json.RawMessage `json:"code"`
+		Message string          `json:"message"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	d.Message = raw.Message
+	d.Code = nil
+	if len(raw.Code) > 0 && string(raw.Code) != "null" {
+		var n int64
+		if err := json.Unmarshal(raw.Code, &n); err == nil {
+			d.Code = &n
+		} else {
+			var s string
+			if err := json.Unmarshal(raw.Code, &s); err == nil {
+				if parsed, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &n); err == nil && parsed == 1 {
+					d.Code = &n
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // APIError represents an error returned by the Cloudflare Email Sending API.
 type APIError struct {
 	HTTPStatus int              `json:"statusCode"`

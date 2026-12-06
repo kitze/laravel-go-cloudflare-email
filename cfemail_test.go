@@ -278,4 +278,106 @@ func TestUnconfiguredSkipsWithoutHTTPAndStrictFails(t *testing.T) {
 	if _, err := client.SendStrict(context.Background(), msg); !errors.Is(err, cfemail.ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig from SendStrict, got %v", err)
 	}
+
+	// Laravel Transport.Send must NOT swallow missing credentials as nil (silent drop).
+	err = client.Transport().Send(context.Background(), &mail.Email{
+		From:    mail.Addr("hi@kitze.io"),
+		To:      []mail.Address{mail.Addr("ada@acme.dev")},
+		Subject: "No creds via transport",
+		Text:    "hi",
+	})
+	if !errors.Is(err, cfemail.ErrInvalidConfig) {
+		t.Fatalf("Transport.Send unconfigured err=%v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestMalformedResponsesSubjectCRLFAndUnsupportedFeatures(t *testing.T) {
+	t.Parallel()
+
+	var respBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(respBody))
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := cfemail.DefaultConfig(testAccountID, "cf_tok")
+	cfg.APIBaseURL = srv.URL
+	cfg.AllowInsecureAPIURL = true
+	cfg.FromAddress = "hi@kitze.io"
+	client := cfemail.NewClient(cfg)
+
+	validMsg := cfemail.EmailMessage{
+		To:      cfemail.Recipients{"ada@acme.dev"},
+		Subject: "Hi",
+		Text:    "Hello",
+	}
+
+	// 1. HTTP 200 with non-JSON HTML, missing success, or string-code success:false must return ErrAPI.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"html-200", "<html>OK</html>"},
+		{"missing-success", `{"result":{"id":"x"}}`},
+		{"string-error-code", `{"success":false,"errors":[{"code":"10000","message":"Rejected"}]}`},
+	} {
+		respBody = tc.body
+		if _, err := client.SendStrict(context.Background(), validMsg); !errors.Is(err, cfemail.ErrAPI) {
+			t.Fatalf("%s: expected ErrAPI, got %v", tc.name, err)
+		}
+	}
+
+	// 2. Subject CRLF rejected in SendStrict and mailkit Client.Send.
+	badSubj := validMsg
+	badSubj.Subject = "Hello\r\nBcc: evil@attacker.example"
+	if _, err := client.SendStrict(context.Background(), badSubj); !errors.Is(err, cfemail.ErrInvalidRequest) {
+		t.Fatalf("SendStrict CRLF subject err=%v, want ErrInvalidRequest", err)
+	}
+	if _, err := client.Send(context.Background(), mailkit.Message{
+		From:    mailkit.Addr("hi@kitze.io"),
+		To:      []mailkit.Address{mailkit.Addr("ada@acme.dev")},
+		Subject: "Hello\r\nBcc: evil@attacker.example",
+		Text:    "Body",
+	}); !errors.Is(err, mailkit.ErrInvalidMessage) {
+		t.Fatalf("Client.Send CRLF subject err=%v, want mailkit.ErrInvalidMessage", err)
+	}
+
+	// 3. Multiple ReplyTo, custom Headers, and Tags fail loudly with ErrUnsupportedFeature in both adapters.
+	if _, err := client.Send(context.Background(), mailkit.Message{
+		From:    mailkit.Addr("hi@kitze.io"),
+		To:      []mailkit.Address{mailkit.Addr("ada@acme.dev")},
+		ReplyTo: []mailkit.Address{mailkit.Addr("a@acme.dev"), mailkit.Addr("b@acme.dev")},
+		Subject: "Multi ReplyTo",
+		Text:    "Body",
+	}); !errors.Is(err, cfemail.ErrUnsupportedFeature) {
+		t.Fatalf("Client.Send multi ReplyTo err=%v, want ErrUnsupportedFeature", err)
+	}
+	if _, err := client.Send(context.Background(), mailkit.Message{
+		From:    mailkit.Addr("hi@kitze.io"),
+		To:      []mailkit.Address{mailkit.Addr("ada@acme.dev")},
+		Headers: map[string]string{"In-Reply-To": "<1@acme.dev>"},
+		Subject: "With Headers",
+		Text:    "Body",
+	}); !errors.Is(err, cfemail.ErrUnsupportedFeature) {
+		t.Fatalf("Client.Send Headers err=%v, want ErrUnsupportedFeature", err)
+	}
+	if err := client.Transport().Send(context.Background(), &mail.Email{
+		From:    mail.Addr("hi@kitze.io"),
+		To:      []mail.Address{mail.Addr("ada@acme.dev")},
+		ReplyTo: []mail.Address{mail.Addr("a@acme.dev"), mail.Addr("b@acme.dev")},
+		Subject: "Multi ReplyTo",
+		Text:    "Body",
+	}); !errors.Is(err, cfemail.ErrUnsupportedFeature) {
+		t.Fatalf("Transport.Send multi ReplyTo err=%v, want ErrUnsupportedFeature", err)
+	}
+	if err := client.Transport().Send(context.Background(), &mail.Email{
+		From:    mail.Addr("hi@kitze.io"),
+		To:      []mail.Address{mail.Addr("ada@acme.dev")},
+		Headers: map[string]string{"List-Unsubscribe": "<https://acme.dev/unsub>"},
+		Subject: "With Headers",
+		Text:    "Body",
+	}); !errors.Is(err, cfemail.ErrUnsupportedFeature) {
+		t.Fatalf("Transport.Send Headers err=%v, want ErrUnsupportedFeature", err)
+	}
 }

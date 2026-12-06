@@ -72,8 +72,8 @@ func (c *Client) IsConfigured() bool { return c.cfg.IsConfigured() }
 // Transport returns a go.laravel.com/mail.Transport backed by c.
 func (c *Client) Transport() *Transport { return NewTransport(c) }
 
-// Send implements mailkit.Mailer. Explicitly rejects CC, BCC, and Attachments
-// rather than silently dropping them.
+// Send implements mailkit.Mailer. Explicitly rejects CC, BCC, Attachments,
+// custom Headers, Tags, and multiple Reply-To addresses rather than silently dropping them.
 func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendResult, error) {
 	if len(msg.CC) > 0 || len(msg.BCC) > 0 {
 		return mailkit.SendResult{}, fmt.Errorf("%w: Cloudflare Email Sending does not support cc or bcc recipients", ErrUnsupportedFeature)
@@ -81,8 +81,29 @@ func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendRes
 	if len(msg.Attachments) > 0 {
 		return mailkit.SendResult{}, fmt.Errorf("%w: Cloudflare Email Sending does not support binary email attachments", ErrUnsupportedFeature)
 	}
+	if len(msg.Headers) > 0 {
+		return mailkit.SendResult{}, fmt.Errorf("%w: Cloudflare Email Sending does not support custom headers", ErrUnsupportedFeature)
+	}
+	if len(msg.Tags) > 0 {
+		return mailkit.SendResult{}, fmt.Errorf("%w: Cloudflare Email Sending does not support tags", ErrUnsupportedFeature)
+	}
+	if len(msg.ReplyTo) > 1 {
+		return mailkit.SendResult{}, fmt.Errorf("%w: Cloudflare Email Sending supports at most one reply-to address", ErrUnsupportedFeature)
+	}
 	if len(msg.To) == 0 {
 		return mailkit.SendResult{}, fmt.Errorf("%w: email must have at least one recipient", ErrInvalidRequest)
+	}
+
+	validateMsg := msg
+	if validateMsg.From.IsZero() {
+		if def := c.cfg.DefaultSender(); def != nil {
+			validateMsg.From = mailkit.Addr(def.Address, def.Name)
+		}
+	}
+	if !validateMsg.From.IsZero() {
+		if err := mailkit.ValidateMessage(validateMsg); err != nil {
+			return mailkit.SendResult{}, err
+		}
 	}
 
 	to := make(Recipients, len(msg.To))
@@ -139,6 +160,9 @@ func (c *Client) sendConfigured(ctx context.Context, msg EmailMessage) (SendResu
 	}
 	if msg.To.HasControlChars() {
 		return SendResult{}, fmt.Errorf("%w: recipient addresses must not contain control characters", ErrInvalidRequest)
+	}
+	if strings.ContainsFunc(msg.Subject, func(r rune) bool { return unicode.IsControl(r) && r != '\t' }) {
+		return SendResult{}, fmt.Errorf("%w: subject must not contain line breaks or control characters", ErrInvalidRequest)
 	}
 
 	htmlBody := ""
@@ -213,9 +237,13 @@ func (c *Client) sendConfigured(ctx context.Context, msg EmailMessage) (SendResu
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxResponseBody = 4 << 20
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 	if err != nil {
-		return SendResult{}, fmt.Errorf("%w: read response: %v", ErrHTTP, err)
+		return SendResult{}, fmt.Errorf("%w: read response: %w", ErrHTTP, err)
+	}
+	if len(respBody) > maxResponseBody {
+		return SendResult{}, fmt.Errorf("%w: response body exceeds %d bytes", ErrHTTP, maxResponseBody)
 	}
 
 	return parseResponse(resp.StatusCode, respBody)
@@ -250,25 +278,28 @@ func parseResponse(status int, body []byte) (SendResult, error) {
 	parsedOK := json.Unmarshal(body, &env) == nil
 
 	if status >= 200 && status < 300 {
-		if parsedOK {
-			if env.Success != nil && !*env.Success {
-				return SendResult{}, &APIError{
-					HTTPStatus: status,
-					Message:    formatErrorMessage(env.Errors, body, status),
-					Errors:     env.Errors,
-				}
+		if !parsedOK {
+			return SendResult{}, &APIError{
+				HTTPStatus: status,
+				Message:    "unexpected non-JSON response: " + truncateBody(body, status),
 			}
-			var msgID string
-			if env.Result != nil {
-				if id := strings.TrimSpace(env.Result.MessageID); id != "" {
-					msgID = id
-				} else if id := strings.TrimSpace(env.Result.ID); id != "" {
-					msgID = id
-				}
-			}
-			return SendResult{Status: StatusSent, MessageID: msgID}, nil
 		}
-		return SendResult{Status: StatusSent}, nil
+		if env.Success == nil || !*env.Success {
+			return SendResult{}, &APIError{
+				HTTPStatus: status,
+				Message:    formatErrorMessage(env.Errors, body, status),
+				Errors:     env.Errors,
+			}
+		}
+		var msgID string
+		if env.Result != nil {
+			if id := strings.TrimSpace(env.Result.MessageID); id != "" {
+				msgID = id
+			} else if id := strings.TrimSpace(env.Result.ID); id != "" {
+				msgID = id
+			}
+		}
+		return SendResult{Status: StatusSent, MessageID: msgID}, nil
 	}
 
 	if parsedOK {
@@ -339,6 +370,15 @@ func (t *Transport) Send(ctx context.Context, email *mail.Email) error {
 	if len(email.Attachments) > 0 {
 		return fmt.Errorf("%w: Cloudflare Email Sending transport does not support binary email attachments", ErrUnsupportedFeature)
 	}
+	if len(email.Headers) > 0 {
+		return fmt.Errorf("%w: Cloudflare Email Sending transport does not support custom headers", ErrUnsupportedFeature)
+	}
+	if len(email.Tags) > 0 {
+		return fmt.Errorf("%w: Cloudflare Email Sending transport does not support tags", ErrUnsupportedFeature)
+	}
+	if len(email.ReplyTo) > 1 {
+		return fmt.Errorf("%w: Cloudflare Email Sending transport supports at most one reply-to address", ErrUnsupportedFeature)
+	}
 	if len(email.To) == 0 {
 		return fmt.Errorf("%w: email must have at least one recipient", ErrInvalidRequest)
 	}
@@ -366,7 +406,7 @@ func (t *Transport) Send(ctx context.Context, email *mail.Email) error {
 		replyTo = strings.TrimSpace(email.ReplyTo[0].Email)
 	}
 
-	_, err := t.client.SendEmail(ctx, EmailMessage{
+	_, err := t.client.SendStrict(ctx, EmailMessage{
 		To:      to,
 		Subject: email.Subject,
 		HTML:    htmlBody,
