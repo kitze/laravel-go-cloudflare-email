@@ -199,33 +199,34 @@ func (c *Client) sendConfigured(ctx context.Context, msg EmailMessage) (SendResu
 		return SendResult{}, err
 	}
 
+	to := make(Recipients, len(msg.To))
+	for i, addr := range msg.To {
+		to[i] = strings.TrimSpace(addr)
+	}
+
 	payload := wirePayload{
 		From:    from,
 		HTML:    htmlBody,
 		ReplyTo: replyTo,
 		Subject: msg.Subject,
 		Text:    textBody,
-		To:      msg.To,
+		To:      to,
 	}
 
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(payload); err != nil {
-		return SendResult{}, fmt.Errorf("%w: marshal payload: %v", ErrInvalidRequest, err)
+		return SendResult{}, fmt.Errorf("%w: marshal payload: %w", ErrInvalidRequest, err)
 	}
 	rawJSON := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 
-	reqCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		reqCtx, cancel = context.WithTimeout(ctx, c.cfg.EffectiveTimeout())
-		defer cancel()
-	}
+	reqCtx, cancel := context.WithTimeout(ctx, c.cfg.EffectiveTimeout())
+	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(rawJSON))
 	if err != nil {
-		return SendResult{}, fmt.Errorf("%w: %v", ErrHTTP, err)
+		return SendResult{}, fmt.Errorf("%w: %w", ErrHTTP, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
@@ -233,7 +234,7 @@ func (c *Client) sendConfigured(ctx context.Context, msg EmailMessage) (SendResu
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return SendResult{}, fmt.Errorf("%w: %v", ErrHTTP, err)
+		return SendResult{}, fmt.Errorf("%w: %w", ErrHTTP, err)
 	}
 	defer resp.Body.Close()
 
@@ -400,7 +401,11 @@ func (t *Transport) Send(ctx context.Context, email *mail.Email) error {
 		return fmt.Errorf("%w: email must have an HTML or plain-text body for Cloudflare Email Sending", ErrInvalidRequest)
 	}
 
-	from := SenderFromLaravelAddress(email.From, t.client.cfg.DefaultFromName())
+	var from *Sender
+	if strings.TrimSpace(email.From.Email) != "" || strings.TrimSpace(email.From.Name) != "" {
+		s := SenderFromLaravelAddress(email.From, t.client.cfg.DefaultFromName())
+		from = &s
+	}
 	var replyTo string
 	if len(email.ReplyTo) > 0 {
 		replyTo = strings.TrimSpace(email.ReplyTo[0].Email)
@@ -411,7 +416,7 @@ func (t *Transport) Send(ctx context.Context, email *mail.Email) error {
 		Subject: email.Subject,
 		HTML:    htmlBody,
 		Text:    textBody,
-		From:    &from,
+		From:    from,
 		ReplyTo: replyTo,
 	})
 	return err

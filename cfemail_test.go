@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -294,10 +295,11 @@ func TestUnconfiguredSkipsWithoutHTTPAndStrictFails(t *testing.T) {
 func TestMalformedResponsesSubjectCRLFAndUnsupportedFeatures(t *testing.T) {
 	t.Parallel()
 
-	var respBody string
+	var respBody atomic.Value
+	respBody.Store("")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(respBody))
+		_, _ = w.Write([]byte(respBody.Load().(string)))
 	}))
 	t.Cleanup(srv.Close)
 
@@ -322,7 +324,7 @@ func TestMalformedResponsesSubjectCRLFAndUnsupportedFeatures(t *testing.T) {
 		{"missing-success", `{"result":{"id":"x"}}`},
 		{"string-error-code", `{"success":false,"errors":[{"code":"10000","message":"Rejected"}]}`},
 	} {
-		respBody = tc.body
+		respBody.Store(tc.body)
 		if _, err := client.SendStrict(context.Background(), validMsg); !errors.Is(err, cfemail.ErrAPI) {
 			t.Fatalf("%s: expected ErrAPI, got %v", tc.name, err)
 		}
@@ -381,3 +383,219 @@ func TestMalformedResponsesSubjectCRLFAndUnsupportedFeatures(t *testing.T) {
 		t.Fatalf("Transport.Send Headers err=%v, want ErrUnsupportedFeature", err)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCustomHTTPClientEnforcesConfiguredTimeoutAndPreservesErrorChain(t *testing.T) {
+	t.Parallel()
+
+	var seenDeadline time.Time
+	var hadDeadline bool
+
+	cfg := cfemail.DefaultConfig(testAccountID, "cf_tok")
+	cfg.FromAddress = "hi@kitze.io"
+	cfg.Timeout = 1 * time.Second
+	cfg.HTTPClient = &http.Client{
+		Timeout: 0,
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seenDeadline, hadDeadline = r.Context().Deadline()
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       http.NoBody,
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	client := cfemail.NewClient(cfg)
+
+	msg := cfemail.EmailMessage{
+		To:      cfemail.Recipients{"ada@acme.dev"},
+		Subject: "Hi",
+		Text:    "Hello",
+	}
+
+	// Long parent deadline must be tightened to EffectiveTimeout (1s).
+	longCtx, cancelLong := context.WithTimeout(context.Background(), time.Minute)
+	defer cancelLong()
+	start := time.Now()
+	_, _ = client.SendStrict(longCtx, msg)
+	if !hadDeadline {
+		t.Fatal("expected request context to have deadline")
+	}
+	remaining := seenDeadline.Sub(start)
+	if remaining <= 0 || remaining > 2*time.Second {
+		t.Fatalf("expected deadline ~1s from start, got %v", remaining)
+	}
+
+	// Shorter parent deadline remains effective.
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancelShort()
+	start = time.Now()
+	_, _ = client.SendStrict(shortCtx, msg)
+	remaining = seenDeadline.Sub(start)
+	if remaining <= 0 || remaining > 300*time.Millisecond {
+		t.Fatalf("expected shorter parent deadline (~150ms), got %v", remaining)
+	}
+
+	// Canceled context preserves both ErrHTTP and context.Canceled.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := client.SendStrict(canceledCtx, msg)
+	if !errors.Is(err, cfemail.ErrHTTP) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ErrHTTP + context.Canceled, got %v", err)
+	}
+
+	// Expired deadline preserves both ErrHTTP and context.DeadlineExceeded.
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	_, err = client.SendStrict(expiredCtx, msg)
+	if !errors.Is(err, cfemail.ErrHTTP) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected ErrHTTP + context.DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestTransportEmptyFromFallsBackToDefaultAndTrimsDirectRecipients(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		mu.Lock()
+		bodies = append(bodies, buf.String())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"success":true,"result":{"id":"ok"}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := cfemail.DefaultConfig(testAccountID, "cf_tok")
+	cfg.APIBaseURL = srv.URL
+	cfg.AllowInsecureAPIURL = true
+	cfg.FromAddress = "default@kitze.io"
+	cfg.FromName = "Kitze Default"
+	client := cfemail.NewClient(cfg)
+
+	// 1. Transport.Send with empty From falls back to default sender.
+	if err := client.Transport().Send(context.Background(), &mail.Email{
+		To:      []mail.Address{mail.Addr("ada@acme.dev")},
+		Subject: "Default From",
+		Text:    "Hello",
+	}); err != nil {
+		t.Fatalf("Transport.Send with empty From failed: %v", err)
+	}
+
+	// 2. Transport.Send with explicit From overrides default.
+	if err := client.Transport().Send(context.Background(), &mail.Email{
+		From:    mail.Addr("custom@kitze.io", "Custom"),
+		To:      []mail.Address{mail.Addr("ada@acme.dev")},
+		Subject: "Custom From",
+		Text:    "Hello",
+	}); err != nil {
+		t.Fatalf("Transport.Send with explicit From failed: %v", err)
+	}
+
+	// 3. Direct SendStrict trims recipient whitespace without mutating caller slice.
+	origTo := cfemail.Recipients{"  alice@example.com  ", " bob@example.com "}
+	if _, err := client.SendStrict(context.Background(), cfemail.EmailMessage{
+		To:      origTo,
+		Subject: "Trimmed",
+		Text:    "Hello",
+	}); err != nil {
+		t.Fatalf("SendStrict with padded recipients failed: %v", err)
+	}
+	if origTo[0] != "  alice@example.com  " || origTo[1] != " bob@example.com " {
+		t.Fatalf("caller slice was mutated: %#v", origTo)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 3 {
+		t.Fatalf("expected 3 requests, got %d", len(bodies))
+	}
+	if !strings.Contains(bodies[0], `"from":{"address":"default@kitze.io","name":"Kitze Default"}`) {
+		t.Fatalf("expected default sender in body[0], got %s", bodies[0])
+	}
+	if !strings.Contains(bodies[1], `"from":{"address":"custom@kitze.io","name":"Custom"}`) {
+		t.Fatalf("expected custom sender in body[1], got %s", bodies[1])
+	}
+	if !strings.Contains(bodies[2], `"to":["alice@example.com","bob@example.com"]`) {
+		t.Fatalf("expected trimmed recipients in body[2], got %s", bodies[2])
+	}
+}
+
+func TestConfigRejectsForceQueryAndTypesUnmarshalCorrectly(t *testing.T) {
+	t.Parallel()
+
+	for _, raw := range []string{
+		"https://api.cloudflare.com?",
+		"https://api.cloudflare.com/client/v4?",
+	} {
+		cfg := cfemail.DefaultConfig(testAccountID, "tok")
+		cfg.APIBaseURL = raw
+		if _, err := cfg.SendEndpoint(); !errors.Is(err, cfemail.ErrInvalidConfig) {
+			t.Fatalf("SendEndpoint(%q) err=%v, want ErrInvalidConfig", raw, err)
+		}
+	}
+
+	// APIErrorDetail code parsing.
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		wantCode *int64
+		wantMsg  string
+	}{
+		{"int", `{"code":10000,"message":"m1"}`, ptrInt64(10000), "m1"},
+		{"string-int", `{"code":"10000","message":"m2"}`, ptrInt64(10000), "m2"},
+		{"padded-string-int", `{"code":" 42 ","message":"m3"}`, ptrInt64(42), "m3"},
+		{"mixed-alnum", `{"code":"10000abc","message":"m4"}`, nil, "m4"},
+		{"decimal-string", `{"code":"10000.5","message":"m5"}`, nil, "m5"},
+		{"overflow", `{"code":"99999999999999999999999","message":"m6"}`, nil, "m6"},
+	} {
+		var d cfemail.APIErrorDetail
+		if err := json.Unmarshal([]byte(tc.raw), &d); err != nil {
+			t.Fatalf("%s: unmarshal failed: %v", tc.name, err)
+		}
+		if d.Message != tc.wantMsg {
+			t.Fatalf("%s: message=%q, want %q", tc.name, d.Message, tc.wantMsg)
+		}
+		if (d.Code == nil) != (tc.wantCode == nil) || (d.Code != nil && *d.Code != *tc.wantCode) {
+			t.Fatalf("%s: code=%v, want %v", tc.name, d.Code, tc.wantCode)
+		}
+	}
+
+	// Recipients JSON round-trip including null.
+	var r cfemail.Recipients = cfemail.Recipients{"prior@example.com"}
+	if err := json.Unmarshal([]byte("null"), &r); err != nil {
+		t.Fatalf("unmarshal null: %v", err)
+	}
+	if r != nil {
+		t.Fatalf("expected nil Recipients for JSON null, got %#v", r)
+	}
+
+	if b, err := json.Marshal(cfemail.Recipients(nil)); err != nil || string(b) != "null" {
+		t.Fatalf("marshal nil Recipients = (%q, %v)", string(b), err)
+	}
+
+	if err := json.Unmarshal([]byte(`[]`), &r); err != nil || len(r) != 0 {
+		t.Fatalf("unmarshal []: (%#v, %v)", r, err)
+	}
+	if err := json.Unmarshal([]byte(`"one@example.com"`), &r); err != nil || len(r) != 1 || r[0] != "one@example.com" {
+		t.Fatalf("unmarshal single: (%#v, %v)", r, err)
+	}
+	if err := json.Unmarshal([]byte(`["a@example.com","b@example.com"]`), &r); err != nil || len(r) != 2 {
+		t.Fatalf("unmarshal multi: (%#v, %v)", r, err)
+	}
+	if err := json.Unmarshal([]byte(`123`), &r); err == nil {
+		t.Fatal("expected error for invalid JSON type 123")
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }

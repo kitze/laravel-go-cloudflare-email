@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -47,7 +48,7 @@ func (d *APIErrorDetail) UnmarshalJSON(data []byte) error {
 		} else {
 			var s string
 			if err := json.Unmarshal(raw.Code, &s); err == nil {
-				if parsed, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &n); err == nil && parsed == 1 {
+				if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
 					d.Code = &n
 				}
 			}
@@ -144,16 +145,16 @@ func (r Recipients) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON decodes either a JSON string or a JSON string array.
 func (r *Recipients) UnmarshalJSON(data []byte) error {
-	var single string
-	if err := json.Unmarshal(data, &single); err == nil {
-		*r = Recipients{single}
+	var list []string
+	if err := json.Unmarshal(data, &list); err == nil {
+		*r = Recipients(list)
 		return nil
 	}
-	var list []string
-	if err := json.Unmarshal(data, &list); err != nil {
+	var single string
+	if err := json.Unmarshal(data, &single); err != nil {
 		return err
 	}
-	*r = Recipients(list)
+	*r = Recipients{single}
 	return nil
 }
 

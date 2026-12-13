@@ -169,7 +169,7 @@ func (c Config) ValidateAPIBaseURL() (string, error) {
 	if parsed.User != nil {
 		return "", fmt.Errorf("%w: CLOUDFLARE_API_BASE_URL must not contain embedded credentials", ErrInvalidConfig)
 	}
-	if parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", fmt.Errorf("%w: CLOUDFLARE_API_BASE_URL must not contain a query string or fragment", ErrInvalidConfig)
 	}
 	host := parsed.Hostname()
