@@ -3,8 +3,8 @@ module github.com/kitze/laravel-go-cloudflare-email
 go 1.27
 
 require (
-	github.com/kitze/laravel-go-mail-kit v0.1.1
-	go.laravel.com v0.2.0
+	github.com/kitze/laravel-go-mail-kit v0.2.2
+	go.laravel.com v0.4.0
 )
 
 require (
